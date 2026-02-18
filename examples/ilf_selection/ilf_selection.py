@@ -20,6 +20,35 @@ from graph_of_thoughts import controller, language_models, operations, prompter,
 _GLOBAL_LM_FOR_SCORING = None
 _USE_LLM_SEMANTIC = False  # 默认关闭（避免额外成本）
 
+CRITIC_PROMPT = """你是一个IFPUG功能点分析专家。请评估以下识别出的ILF（内部逻辑文件）功能点列表是否准确。
+
+[需求文档]
+{requirement_text}
+
+[识别出的ILF列表]
+{ilf_list}
+
+[评估标准]
+1. ILF必须是用户可识别的数据组
+2. ILF必须在应用边界内维护
+3. ILF不能是处理过程或操作
+4. ILF不能是外部接口文件（EIF）
+5. 必须是完整的逻辑数据组，而非单个字段
+
+[评估要求]
+1. 请**逐个**评估列表中的每个功能点，判断其是否符合ILF定义（符合得1分，不符合得0分）。
+2. 检查是否有**遗漏**的ILF功能点（Recall分析）。
+3. 如果列表为空，请判断需求文档中是否确实没有ILF。如果确实没有，给1.0分；如果有遗漏，根据遗漏程度扣分。
+
+请按以下步骤思考：
+1. 需求分析：文档中应该有哪些ILF？
+2. 逐项评分：对[识别出的ILF列表]中的每一项打分。
+3. 遗漏分析：有哪些应该识别但未识别的？
+4. 综合评分：综合考虑 Precision (列表中的正确率) 和 Recall (是否遗漏)。
+
+请最后输出一个0.0到1.0的数字分数，格式如下：
+**最终评分**：0.85"""
+
 def set_scoring_lm(lm, use_semantic: bool = False):
     """
     设置用于评分的LLM实例。
@@ -118,6 +147,66 @@ def check_ilf_semantic_similarity(name1: str, name2: str, lm=None, use_lm: bool 
     fallback_score = _string_similarity(name1, name2)
     logging.warning(f"Falling back to string similarity for '{name1}' vs '{name2}': {fallback_score:.2f}")
     return fallback_score
+
+def score_ilf_by_critic(ilf_list: List[str], requirement_text: str, lm) -> float:
+    """
+    使用LLM Critic评估ILF识别结果的质量（不依赖Ground Truth）。
+    
+    :param ilf_list: 识别出的ILF功能点列表
+    :param requirement_text: 需求文档
+    :param lm: 语言模型实例
+    :return: 评分 (0.0 - 1.0)
+    """
+    if not lm:
+        logging.warning("No LLM provided for critic scoring, returning 0.0")
+        return 0.0
+        
+    # 处理空列表的情况
+    ilf_str = ", ".join(ilf_list) if ilf_list else "无 (None)"
+        
+    prompt = CRITIC_PROMPT.format(
+        requirement_text=requirement_text,
+        ilf_list=ilf_str
+    )
+    
+    try:
+        logging.info(f"Querying Critic for score...")
+        query_response = lm.query(prompt, num_responses=1)
+        response_texts = lm.get_response_texts(query_response)
+        
+        if response_texts:
+            text = response_texts[0].strip()
+            logging.debug(f"Critic response: '{text}'")
+            
+            # 优先匹配 "**最终评分**：0.85" 这种明确格式
+            match = re.search(r'\*\*最终评分\*\*[:：]\s*(\d?\.?\d+)', text)
+            if match:
+                score_str = match.group(1)
+                # 处理只有小数点的情况
+                if score_str != ".":
+                    val = float(score_str)
+                    val = max(0.0, min(1.0, val))
+                    logging.info(f"Critic score for {ilf_list}: {val}")
+                    return val
+
+            # 备选：匹配最后出现的数字
+            matches = re.findall(r'(\d?\.?\d+)', text)
+            if matches:
+                 # 简单策略：取最后一个看起来像分数的数字
+                 for m in reversed(matches):
+                     if m == ".": continue
+                     try:
+                         val = float(m)
+                         if 0.0 <= val <= 1.0:
+                             logging.info(f"Critic score for {ilf_list} (fallback match): {val}")
+                             return val
+                     except:
+                         continue
+                         
+    except Exception as e:
+        logging.error(f"Error querying critic: {e}")
+    
+    return 0.0
 
 def calculate_ilf_similarity(predicted: List[str], ground_truth: List[str], lm=None, use_lm_semantic: bool = True) -> Dict:
     """
@@ -307,12 +396,11 @@ def test_ilf_assessment(state: Dict) -> bool:
 def score_assessment(state: Dict) -> float:
     """
     Function to locally score the assessment that serves as a score.
-    使用ILF功能点列表的相似度作为分数。
-    支持使用LLM进行语义相似度判断。
-
+    使用LLM Critic进行评分（不使用Ground Truth进行选择，但会计算GT指标以供参考）。
+    
     :param state: Thought state to be scored.
     :type state: Dict
-    :return: Score (0.0 to 1.0) based on ILF list similarity.
+    :return: Score (0.0 to 1.0) based on Critic's evaluation.
     :rtype: float
     """
     try:
@@ -323,8 +411,9 @@ def score_assessment(state: Dict) -> float:
             # 向后兼容
             prediction = []
             
-        ground_truth = state["ground_truth"]  # 现在也是列表
-        
+        ground_truth = state.get("ground_truth", [])  # 地面真值可能为空
+            
+        # 1. 计算与Ground Truth的相似度（仅用于记录和最终评估，不用于选择）
         # 使用全局LLM进行语义相似度判断
         similarity_result = calculate_ilf_similarity(
             prediction, ground_truth,
@@ -332,10 +421,28 @@ def score_assessment(state: Dict) -> float:
             use_lm_semantic=_USE_LLM_SEMANTIC
         )
         
-        # 保存详细指标到state
-        state["evaluation_metrics"] = similarity_result
+        # 保存GT评估指标到state，供后续查看
+        state["gt_metrics"] = similarity_result
+        state["evaluation_metrics"] = similarity_result # 为了兼容性，也保留这个
         
-        return similarity_result["f1_score"]
+        # 2. 使用LLM Critic进行评分（用于路径选择）
+        requirement_text = state.get("requirement_text", "")
+        critic_score = score_ilf_by_critic(
+            prediction, 
+            requirement_text, 
+            lm=_GLOBAL_LM_FOR_SCORING
+        )
+        
+        state["critic_score"] = critic_score
+        
+        # TODO: 暂时混合两个分数？或者完全切换到Critic分数？
+        # 用户要求："换一种score的方法；当然原来的score还是要保留"
+        # 解释为：选择路径时使用Critic分数，但保留GT分数用于最终展示。
+        
+        logging.info(f"Score - Critic: {critic_score}, GT F1: {similarity_result['f1_score']}")
+        
+        return critic_score
+        
     except Exception as e:
         logging.error(f"Error in score_assessment: {e}")
         return 0.0
@@ -489,7 +596,7 @@ ILF功能点列表：无"""
 - 哪些数据组用户可以直接识别
 
 系统视角 - 关注：
-- 哪些数据有完整的CRUD操作流程
+- 哪些数据有完整的CRUD操作流程（特别是写操作/更新操作证据）
 - 哪些数据在应用边界内独立维护
 - 哪些数据有必要的关联关系支持
 
@@ -524,7 +631,7 @@ IFPUG规则视角 - 关注：
 如果没有ILF功能点，请输出：
 该视角识别的ILF功能点：无"""
 
-    merge_prompt = """你是一个IFPUG功能点分析专家。请综合以下三个视角的分析结果，得出最终的ILF功能点列表。
+    merge_prompt = """你是一个IFPUG功能点分析专家。请根据以下“分级聚合与冲突仲裁机制”合并三个视角的分析结果，得出最终的ILF功能点列表。
 
 [需求文档]
 {requirement_text}
@@ -539,43 +646,30 @@ IFPUG规则视角 - 关注：
 IFPUG规则视角分析：
 {ifpug_perspective}
 
-[分析要求]
-1. ILF必须同时满足以下所有条件：
-   - 是用户可识别的完整逻辑相关数据组
-   - 在应用边界内维护
-   - 通过应用的基本流程维护
-   - 数据组必须能独立满足业务需求
-   - 具有完整的CRUD操作支持
+[分级聚合与冲突仲裁机制]
+1. 强一致性保留（最高置信度）：
+   - 当用户、系统及规则三个视角均识别出同一功能点时，视为最高置信度，**直接判定为有效**。
 
-2. 需要排除的情况：
-   - 数据组不完整，需要与其他数据组配合使用
-   - 缺乏完整的维护流程
-   - 不在应用边界内维护
-   - 不符合IFPUG规则的要求
+2. 多数表决与反证（中等置信度）：
+   - 当仅有两个视角达成共识（例如 User+Rule 认同，但 System 误判）时，**倾向于保留**该结果。
+   - **反证逻辑**：请仔细检查那个持反对意见的视角（如 System 视角）是否忽略了关键证据（例如忽略了隐式的写操作）。如果发现反对意见是误判，则保留该功能点；如果反对意见有理有据（如确实没有维护流程），则剔除。
 
-请按以下步骤综合分析：
-1. 汇总三个视角识别的所有功能点
-2. 对每个功能点，检查三个视角的一致性
-3. 去除重复项和明显不符合条件的项
-4. 对有争议的功能点进行深入分析
-5. 得出最终的ILF功能点列表
+3. 争议项否定（低置信度）：
+   - 对于仅被单一视角识别的孤立项（例如仅 User 视角识别），**默认判定为无效**。
+   - 例外情况：除非该视角提供了**极强**的且无可辩驳的业务/技术证据证明其独立性和维护性，否则一律剔除。
+
+请按以下步骤执行仲裁：
+1. 列出所有候选功能点及其支持的视角（例如：Job Info - [用户, 规则]）。
+2. 应用上述三条机制进行逐一判定，并简述理由。
+3. 针对“多数表决”的情况，明确执行反证检查。
 
 请输出：
-1. 各视角关键发现：
-   用户视角识别：[功能点列表]
-   系统视角识别：[功能点列表]
-   IFPUG规则视角识别：[功能点列表]
+1. 仲裁过程：
+   - [功能点A]: 支持视角=[...], 判定结果=[保留/剔除], 理由=...
+   - [功能点B]: ...
 
-2. 一致性分析：
-   - 三个视角都认同的：[功能点列表]
-   - 两个视角认同的：[功能点列表及分析]
-   - 仅一个视角认同的：[功能点列表及分析]
-
-3. 争议功能点处理：
-   [对有争议的功能点进行详细分析]
-
-4. 综合结论：
-   [总结性分析]
+2. 最终结论：
+   [总结性描述]
 
 **【重要】请在最后一行严格按照以下格式输出（必须使用方括号，功能点之间用逗号分隔）：**
 
@@ -647,14 +741,35 @@ IFPUG规则视角分析：
     def aggregation_prompt(self, state_dicts: List[Dict], **kwargs) -> str:
         """
         Generate an aggregation prompt for the language model.
-
-        :param state_dicts: The thought states that should be aggregated.
-        :type state_dicts: List[Dict]
-        :param kwargs: Additional keyword arguments.
-        :return: The aggregation prompt.
-        :rtype: str
+        Collects outputs from different perspectives and formats the merge_prompt.
         """
-        pass
+        user_perspective = ""
+        system_perspective = ""
+        ifpug_perspective = ""
+        requirement_text = ""
+
+        for state in state_dicts:
+            if "requirement_text" in state and not requirement_text:
+                requirement_text = state["requirement_text"]
+            
+            if "perspective" in state:
+                perspective = state["perspective"]
+                # Try to use the specifically stored perspective text if available
+                if perspective == "用户视角":
+                    user_perspective = state.get("user_perspective", state.get("current", ""))
+                elif perspective == "系统视角":
+                    system_perspective = state.get("system_perspective", state.get("current", ""))
+                elif perspective == "IFPUG规则视角":
+                    ifpug_perspective = state.get("ifpug_perspective", state.get("current", ""))
+        
+        logging.debug(f"Aggregation Prompt - User: {len(user_perspective)}, System: {len(system_perspective)}, IFPUG: {len(ifpug_perspective)}")
+
+        return self.merge_prompt.format(
+            requirement_text=requirement_text,
+            user_perspective=user_perspective,
+            system_perspective=system_perspective,
+            ifpug_perspective=ifpug_perspective
+        )
 
     def improve_prompt(self, current: str, aggr1: str, aggr2: str, **kwargs) -> str:
         """
@@ -952,15 +1067,35 @@ class FunctionPointParser(parser.Parser):
     def parse_aggregation_answer(self, states: List[Dict], texts: List[str]) -> Union[Dict, List[Dict]]:
         """
         Parse the response from the language model for an aggregation prompt.
-
-        :param states: The thought states used to generate the prompt.
-        :type states: List[Dict]
-        :param texts: The responses to the prompt from the language model.
-        :type texts: List[str]
-        :return: The new thought states after parsing the respones from the language model.
-        :rtype: Union[Dict, List[Dict]]
         """
-        pass
+        new_states = []
+        for text in texts:
+            try:
+                # Use the first state as a base for the new state, but be careful what to keep
+                base_state = states[0] if states else {}
+                new_state = base_state.copy()
+                
+                # Cleanup specific perspective keys from the previous state to avoid confusion
+                for key in ["perspective", "user_perspective", "system_perspective", "ifpug_perspective", "current"]:
+                    if key in new_state:
+                        del new_state[key]
+
+                # Save the raw response
+                new_state["current"] = text
+                new_state["merged_analysis"] = text
+                new_state["phase"] = "merge" # Ensure phase is set
+                
+                # Extract the answer (ILF list)
+                answer = self.extract_answer(text)
+                new_state["final_answer"] = answer
+                
+                new_states.append(new_state)
+            except Exception as e:
+                logging.error(f"Could not parse aggregation answer: {text}. Error: {e}")
+                default_state = {"current": text, "final_answer": [], "parse_error": str(e)}
+                new_states.append(default_state)
+        
+        return new_states
 
     def parse_improve_answer(self, state: Dict, texts: List[str]) -> Dict:
         """
@@ -1000,6 +1135,21 @@ class FunctionPointParser(parser.Parser):
         :rtype: List[float]
         """
         pass
+
+
+class ScoringGroundTruth(operations.GroundTruth):
+    """
+    Extended GroundTruth operation that also updates the thought score
+    based on the F1 score calculated during evaluation.
+    """
+    def _execute(self, lm: language_models.AbstractLanguageModel, prompter: prompter.Prompter, parser: parser.Parser, **kwargs) -> None:
+        super()._execute(lm, prompter, parser, **kwargs)
+        
+        for thought in self.thoughts:
+            if "evaluation_metrics" in thought.state:
+                # Update the score to reflect the actual F1 score against Ground Truth
+                thought.score = thought.state["evaluation_metrics"].get("f1_score", 0.0)
+                logging.debug(f"Updated final thought score to F1: {thought.score}")
 
 def io() -> operations.GraphOfOperations:
     """
@@ -1096,12 +1246,8 @@ def got() -> operations.GraphOfOperations:
         perspective_results.append(keep_best)
 
     # 2. 合并三个视角的结果
-    merge = operations.Generate(1, 1)
-    # 设置合并阶段的状态
-    merge.initial_state = {
-        "phase": "merge",
-        "merge_perspectives": True
-    }
+    # 使用 Aggregate 操作来合并多个前驱状态
+    merge = operations.Aggregate(1) # 1 response
     for result in perspective_results:
         merge.add_predecessor(result)
     operations_graph.add_operation(merge)
@@ -1116,7 +1262,7 @@ def got() -> operations.GraphOfOperations:
     operations_graph.add_operation(final_keep)
 
     # 4. 验证
-    operations_graph.append_operation(operations.GroundTruth(test_ilf_assessment))
+    operations_graph.append_operation(ScoringGroundTruth(test_ilf_assessment))
 
     return operations_graph
 
@@ -1271,18 +1417,18 @@ if __name__ == "__main__":
     print("=" * 50)
     
     budget = 5
-    samples = [0,1,2,3,4,5]  # 使用前两个样本进行测试
-    approaches = [tot]  # 先用简单方法测试
+    samples = [0]  # 使用前两个样本进行测试
+    approaches = [got]  # 先用简单方法测试
 
     print(f"📊 实验配置:")
     print(f"   - 预算: ${budget}")
     print(f"   - 样本数量: {len(samples)}")
     print(f"   - 方法: {[method.__name__ for method in approaches]}")
-    print(f"   - 模型: qwen3")
+    print(f"   - 模型: deepseek")
     print("=" * 50)
 
 
-    spent = run(samples, approaches, budget, "qwen3-235b")
+    spent = run(samples, approaches, budget, "deepseek")
 
     print("=" * 50)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
     print(f"✅ 实验完成！")
